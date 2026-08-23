@@ -1,0 +1,10 @@
+/data/
+/.env
+/.idea/
+/.vscode/
+*.db
+*.db-shm
+*.db-wal
+*.log
+/coverage.out
+/server
