@@ -35,25 +35,37 @@ func New(store JobStore, handlers map[string]Handler, logger *slog.Logger, owner
 	}
 	return &Runner{store: store, handlers: handlers, logger: logger, owner: owner, kinds: kinds, poll: poll, lease: lease, maxAttempts: maxAttempts}, nil
 }
+// settlementTimeout bounds the bookkeeping that runs after a handler returns
+// (recording a retry or marking completion). It is deliberately independent of
+// the lease so that a handler which exhausts the lease still has a live
+// context to settle its outcome; otherwise the job would stay leased, never
+// enter backoff, and never be reclaimable by a later poll.
+const settlementTimeout = 10 * time.Second
+
 func (r *Runner) Run(ctx context.Context) {
 	ticker := time.NewTicker(r.poll)
 	defer ticker.Stop()
-	_ = r.recover(ctx)
+	_ = r.recover(ctx, time.Now().UTC())
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
+			r.recover(ctx, now)
 			r.process(ctx, now)
 		}
 	}
 }
-func (r *Runner) recover(ctx context.Context) error {
-	count, err := r.store.RecoverExpired(ctx, time.Now().UTC())
-	if err == nil && count > 0 {
+func (r *Runner) recover(ctx context.Context, now time.Time) error {
+	count, err := r.store.RecoverExpired(ctx, now)
+	if err != nil {
+		r.logger.Warn("recover expired jobs failed", "error", err)
+		return err
+	}
+	if count > 0 {
 		r.logger.Info("recovered expired jobs", "count", count)
 	}
-	return err
+	return nil
 }
 func (r *Runner) process(ctx context.Context, now time.Time) {
 	job, err := r.store.Claim(ctx, r.owner, r.kinds, now, r.lease)
@@ -63,14 +75,17 @@ func (r *Runner) process(ctx context.Context, now time.Time) {
 		}
 		return
 	}
+	settlementCtx, settleCancel := context.WithTimeout(ctx, settlementTimeout)
+	defer settleCancel()
 	handler, ok := r.handlers[job.Kind]
 	if !ok {
-		_ = r.store.Retry(ctx, job.ID, r.owner, fmt.Errorf("no handler for %s", job.Kind), now, time.Second)
+		if retryErr := r.store.Retry(settlementCtx, job.ID, r.owner, fmt.Errorf("no handler for %s", job.Kind), now, time.Second); retryErr != nil {
+			r.logger.Error("record worker failure", "error", retryErr)
+		}
 		return
 	}
 	jobCtx, cancel := context.WithTimeout(ctx, r.lease)
 	defer cancel()
-	settlementCtx := jobCtx
 	if err := handler(jobCtx, job); err != nil {
 		delay := backoff(job.Attempt)
 		if retryErr := r.store.Retry(settlementCtx, job.ID, r.owner, err, now, delay); retryErr != nil {

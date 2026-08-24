@@ -2,6 +2,7 @@ package sqlite_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"sync"
@@ -146,6 +147,156 @@ func TestJobLeaseRecoveryAndRetry(t *testing.T) {
 	}
 	if count, err := store.RecoverExpired(ctx, now.Add(2*time.Minute)); err != nil || count != 0 {
 		t.Fatalf("recovery count=%d err=%v", count, err)
+	}
+}
+func TestJobRetryReleasesLeaseAndAdvancesAttempt(t *testing.T) {
+	ctx, store := newStore(t)
+	now := time.Date(2026, 8, 23, 12, 0, 0, 0, time.UTC)
+	if err := store.WithinTransaction(ctx, func(tx repository.Tx) error {
+		return store.Enqueue(ctx, tx, repository.Job{ID: "job-retry", Kind: "quality.release", AggregateID: "lot1", Payload: "{}", MaxAttempts: 3, AvailableAt: now, CreatedAt: now, UpdatedAt: now})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.Claim(ctx, "worker-a", []string{"quality.release"}, now, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Attempt != 1 {
+		t.Fatalf("attempt after claim = %d, want 1", job.Attempt)
+	}
+	if err := store.Retry(ctx, job.ID, "worker-a", errors.New("transient failure"), now, 2*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	var status, leaseOwner sql.NullString
+	var leaseUntil sql.NullInt64
+	var attempt int
+	var available int64
+	var lastError sql.NullString
+	if err := store.WithinTransaction(ctx, func(tx repository.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT status,lease_owner,lease_until,attempt,available_at,last_error FROM outbox_jobs WHERE id=?`, job.ID).Scan(&status, &leaseOwner, &leaseUntil, &attempt, &available, &lastError)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if status.String != "retry" {
+		t.Fatalf("status = %q, want retry", status.String)
+	}
+	if leaseOwner.Valid {
+		t.Fatalf("lease_owner = %q, want released", leaseOwner.String)
+	}
+	if leaseUntil.Valid {
+		t.Fatal("lease_until set, want released")
+	}
+	if attempt != 1 {
+		t.Fatalf("attempt = %d, want 1", attempt)
+	}
+	if available != now.Add(2*time.Second).UnixMilli() {
+		t.Fatalf("available_at = %d, want now+backoff", available)
+	}
+	if !lastError.Valid || lastError.String == "" {
+		t.Fatal("last_error not recorded")
+	}
+	reclaimed, err := store.Claim(ctx, "worker-b", []string{"quality.release"}, now.Add(3*time.Second), time.Minute)
+	if err != nil {
+		t.Fatalf("reclaim after retry failed: %v", err)
+	}
+	if reclaimed.ID != job.ID {
+		t.Fatalf("reclaimed %s, want %s", reclaimed.ID, job.ID)
+	}
+	if reclaimed.Attempt != 2 {
+		t.Fatalf("attempt after reclaim = %d, want 2", reclaimed.Attempt)
+	}
+}
+func TestJobRetryMarksDeadAtMaxAttempts(t *testing.T) {
+	ctx, store := newStore(t)
+	now := time.Date(2026, 8, 23, 12, 0, 0, 0, time.UTC)
+	if err := store.WithinTransaction(ctx, func(tx repository.Tx) error {
+		return store.Enqueue(ctx, tx, repository.Job{ID: "job-dead", Kind: "genealogy.project", AggregateID: "lot1", Payload: "{}", MaxAttempts: 1, AvailableAt: now, CreatedAt: now, UpdatedAt: now})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.Claim(ctx, "worker-a", []string{"genealogy.project"}, now, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Retry(ctx, job.ID, "worker-a", errors.New("permanent"), now, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	var status string
+	var leaseOwner sql.NullString
+	if err := store.WithinTransaction(ctx, func(tx repository.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT status,lease_owner FROM outbox_jobs WHERE id=?`, job.ID).Scan(&status, &leaseOwner)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if status != "dead" {
+		t.Fatalf("status = %q, want dead", status)
+	}
+	if leaseOwner.Valid {
+		t.Fatalf("lease_owner = %q, want released", leaseOwner.String)
+	}
+	if _, err := store.Claim(ctx, "worker-b", []string{"genealogy.project"}, now.Add(time.Hour), time.Minute); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("dead job was reclaimed: err=%v", err)
+	}
+}
+func TestJobCompleteReleasesLease(t *testing.T) {
+	ctx, store := newStore(t)
+	now := time.Date(2026, 8, 23, 12, 0, 0, 0, time.UTC)
+	if err := store.WithinTransaction(ctx, func(tx repository.Tx) error {
+		return store.Enqueue(ctx, tx, repository.Job{ID: "job-done", Kind: "quality.release", AggregateID: "lot1", Payload: "{}", MaxAttempts: 3, AvailableAt: now, CreatedAt: now, UpdatedAt: now})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.Claim(ctx, "worker-a", []string{"quality.release"}, now, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Complete(ctx, job.ID, "worker-a", now); err != nil {
+		t.Fatal(err)
+	}
+	var status, leaseOwner sql.NullString
+	var leaseUntil sql.NullInt64
+	if err := store.WithinTransaction(ctx, func(tx repository.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT status,lease_owner,lease_until FROM outbox_jobs WHERE id=?`, job.ID).Scan(&status, &leaseOwner, &leaseUntil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if status.String != "completed" {
+		t.Fatalf("status = %q, want completed", status.String)
+	}
+	if leaseOwner.Valid {
+		t.Fatalf("lease_owner = %q, want released", leaseOwner.String)
+	}
+	if leaseUntil.Valid {
+		t.Fatal("lease_until set, want released")
+	}
+	if _, err := store.Claim(ctx, "worker-b", []string{"quality.release"}, now.Add(time.Hour), time.Minute); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("completed job was reclaimed: err=%v", err)
+	}
+}
+func TestRecoverExpiredReclaimsLeaseNearCriticalPoint(t *testing.T) {
+	ctx, store := newStore(t)
+	now := time.Date(2026, 8, 23, 12, 0, 0, 0, time.UTC)
+	if err := store.WithinTransaction(ctx, func(tx repository.Tx) error {
+		return store.Enqueue(ctx, tx, repository.Job{ID: "job-stuck", Kind: "quality.release", AggregateID: "lot1", Payload: "{}", MaxAttempts: 3, AvailableAt: now, CreatedAt: now, UpdatedAt: now})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Claim(ctx, "worker-a", []string{"quality.release"}, now, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	count, err := store.RecoverExpired(ctx, now.Add(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("recovery count = %d, want 1", count)
+	}
+	reclaimed, err := store.Claim(ctx, "worker-b", []string{"quality.release"}, now.Add(2*time.Second), time.Minute)
+	if err != nil {
+		t.Fatalf("expired lease not reclaimable: %v", err)
+	}
+	if reclaimed.ID != "job-stuck" {
+		t.Fatalf("reclaimed %s, want job-stuck", reclaimed.ID)
 	}
 }
 func TestDatabaseHasForeignKeysEnabled(t *testing.T) {
